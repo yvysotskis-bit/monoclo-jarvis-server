@@ -703,6 +703,12 @@ http.createServer(async (req, res) => {
       DR.remember(String(b.cardId), b.text, 'ext', b.kind || null);
       return send(res, 200, { ok: true });
     }
+    if (url.pathname === '/edits' && req.method === 'POST') {
+      if (!authed(req)) return send(res, 401, { error: 'token' });
+      const b = await readBody(req);
+      if (!b.sent) return send(res, 400, { error: 'sent' });
+      return send(res, 200, { ok: true, ratio: DR.recordEdit(b) });
+    }
     if (url.pathname === '/rules' && req.method === 'POST') {
       if (!authed(req)) return send(res, 401, { error: 'token' });
       const b = await readBody(req);

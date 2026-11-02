@@ -22,7 +22,27 @@ module.exports = function makeDrafts(ctx) {
   // ---------- Скрипт: єдине джерело правил ----------
   const SCRIPT_FILE = path.join(__dirname, 'script', 'monoclo-script.md');
   let scriptMem = { at: 0, text: '' };
+  // Головне джерело — «мозок» у @monoclo_store_bot (той самий скрипт, що в розширенні, з правилами з «Запам'ятати»).
+  // Файл script/monoclo-script.md — запасний, якщо бот недоступний або BRAIN_URL не задано.
+  const BRAIN_URL = (ENV.BRAIN_URL || '').trim().replace(/\/+$/, '').replace(/\/brain$/, '');
+  const BRAIN_TOKEN = (ENV.BRAIN_TOKEN || '').trim();
+  let brain = { at: 0, text: '', busy: false };
+  status.scriptSource = BRAIN_URL ? 'brain' : 'file';
+  async function refreshBrain() {
+    if (!BRAIN_URL || !BRAIN_TOKEN || brain.busy || Date.now() - brain.at < 15 * 60000) return;
+    brain.busy = true;
+    try {
+      const r = await fetch(BRAIN_URL + '/brain', { headers: { 'X-Brain-Token': BRAIN_TOKEN } });
+      const d = await r.json().catch(() => null);
+      const t = d && d.docs && d.docs.script && d.docs.script.data;
+      if (typeof t === 'string' && t.trim().length > 500) { brain.text = t; status.scriptFrom = 'brain'; }
+      else status.scriptFrom = 'file (у боті скрипт порожній)';
+    } catch (e) { status.scriptFrom = 'file (бот недоступний: ' + e.message + ')'; }
+    brain.at = Date.now(); brain.busy = false;
+  }
   function script() {
+    refreshBrain();
+    if (brain.text) return brain.text;
     try {
       const st = fs.statSync(SCRIPT_FILE);
       if (st.mtimeMs !== scriptMem.at) scriptMem = { at: st.mtimeMs, text: fs.readFileSync(SCRIPT_FILE, 'utf8') };
@@ -127,7 +147,8 @@ module.exports = function makeDrafts(ctx) {
     const since = Date.now() - days * DAY;
     const rows = (store.draftStats || []).filter((s) => s.at >= since);
     if (!rows.length) return '';
-    const used = rows.filter((s) => s.ratio != null);
+    const own = rows.filter((s) => s.own).length;
+    const used = rows.filter((s) => s.ratio != null && !s.own);
     const b = { asis: 0, light: 0, rewritten: 0 };
     for (const s of used) b[editBucket(s.ratio)]++;
     const pct = (n) => (used.length ? Math.round(100 * n / used.length) : 0);
@@ -138,10 +159,20 @@ module.exports = function makeDrafts(ctx) {
     const weak = Object.entries(byKind).filter(([, a]) => a.length >= 3).map(([k, a]) => [k, a.reduce((x, y) => x + y, 0) / a.length, a.length]).sort((a, b2) => b2[1] - a[1]).slice(0, 3);
     if (weak.length) lines.push('Найбільше правок: ' + weak.map(([k, avg, n]) => `${k} ${Math.round(avg * 100)}% (${n})`).join(' · '));
     const src = {}; for (const s of used) src[s.src] = (src[s.src] || 0) + 1;
-    lines.push('Джерела: ' + Object.entries(src).map(([k, n]) => `${k === 'ext' ? 'розширення' : 'телефон'} ${n}`).join(' · '));
+    lines.push('Джерела: ' + Object.entries(src).map(([k, n]) => `${k === 'ext' ? 'розширення' : 'телефон'} ${n}`).join(' · ') + (own ? ` · написано самим без чернетки: ${own}` : ''));
     if (status.cacheRead + status.cacheWrite) lines.push(`Кеш скрипту: ${Math.round(100 * status.cacheRead / (status.cacheRead + status.cacheWrite + status.inputTokens))}% токенів запиту з кешу`);
     return lines.join('\n');
   }
 
-  return { status, script, rules, claude, classify, makeDraft, remember, measure, report, transcript };
+  // Пара «чернетка → надіслано» з розширення (у момент відправки): одразу в статистику.
+  function recordEdit({ draft, sent, client }) {
+    const stats = store.draftStats || (store.draftStats = []);
+    const ratio = draft ? Math.round(editRatio(draft, sent) * 100) / 100 : 1;
+    stats.push({ at: Date.now(), src: 'ext', kind: guessKind(String(client || '') + ' ' + String(sent || '')), ratio, own: !draft });
+    store.draftStats = stats.slice(-4000);
+    persist();
+    return ratio;
+  }
+
+  return { status, script, rules, recordEdit, refreshBrain, claude, classify, makeDraft, remember, measure, report, transcript };
 };
