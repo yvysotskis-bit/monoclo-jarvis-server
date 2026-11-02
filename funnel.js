@@ -752,6 +752,7 @@ async function funnelTick(force = false) {
     for (const card of Object.values(cards)) {
       if (!card.inNew) continue;
       const st = funnelState[card.id] || {};
+      if ((st.holdUntil || 0) > Date.now()) continue;   // етап щойно повернули вручну («скасувати»): таймер не чіпає добу
       if (WAIT_KEYS.includes(card.key)) {
         // Чекаємо на клієнта від нашого останнього повідомлення. Час зміни етапу беремо, лише коли переписки не бачили:
         // інакше перенесення карток між воронками скидало б відлік.

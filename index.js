@@ -281,6 +281,13 @@ const status = { startedAt: Date.now(), lastCycleAt: 0, lastOkAt: 0, lastError: 
 
 const nm = (c) => String(c.title || '').replace(F.HOT_MARK, '').replace(/^Чат з\s+/i, '').trim() || `картка ${c.id}`;
 
+// ---------- Чернетки, самоперевірка, журнал автодій, антиневикуп ----------
+const MCTX = { store, persist, keycrm, internalGet, tgSend, esc, log, F, kcTime, nm, kyivParts, status, CYCLE_MIN };
+const DR = require('./drafts')(MCTX);
+const NP = require('./np')(MCTX);
+MCTX.np = NP;
+const OPS = require('./ops')(MCTX);
+
 async function notifyChanges(before) {
   const { funnelState = {}, funnelCards = {} } = await chrome.storage.local.get(['funnelState', 'funnelCards']);
   const reminds = [];
@@ -326,6 +333,8 @@ async function cycle() {
       try {
         const msgs = normMsgs(await internalGet(`/conversations/messages/by_lead/${c.id}`));
         if (msgs.length) {
+          OPS.noteMessages(msgs);
+          DR.measure(c.id, msgs);
           await F.onHistory({ cardId: c.id, messages: msgs });
           recordResponses(c.id, msgs);
           try { await trackPromises(c, msgs); } catch (e) { log('promises', c.id, e.message); }
@@ -344,6 +353,8 @@ async function cycle() {
     const t = await F.funnelTick(true);
     status.moved = (t && t.moved) || 0;
     await notifyChanges(before);
+    await OPS.digestAuto();
+    await NP.run();
     // Діагностика таймера: чому картки, що чекають на клієнта, ще не в «Нагадуванні».
     try {
       const fl = store.funnelLog || [];
@@ -422,6 +433,23 @@ function recordResponses(cardId, msgs) {
   persist();
 }
 
+// Відповідь з телефона: разом зі сповіщенням про клієнта, що чекає, приходить готова чернетка.
+const SUB_URL = `https://${SUB}.keycrm.app`;
+async function phoneAlert(card, msgs, head, variant = 0) {
+  if (!DR.status.on || ENV.PHONE_DRAFTS === 'off') return tgSend(head, null, true);
+  let body = '';
+  try {
+    const [kind, d] = await Promise.all([DR.classify(msgs), DR.makeDraft(card, msgs, { variant })]);
+    DR.remember(card.id, d.text, 'phone', kind);
+    const warn = d.issues.length ? `\n⚠️ <i>${esc(d.issues.map((x) => x.msg).join('; '))}</i>` : '';
+    body = `\n\n✍️ <b>Чернетка</b> (${esc(kind)}). Натисни, щоб скопіювати:\n<code>${esc(d.text)}</code>${warn}`;
+  } catch (e) { DR.status.lastError = e.message; log('draft', e.message); body = `\n\n<i>Чернетку не вдалося зробити: ${esc(e.message)}</i>`; }
+  return tgSend(head + body, null, true, { reply_markup: { inline_keyboard: [[
+    { text: '🔄 Інший варіант', callback_data: `rd:${card.id}` },
+    { text: '💬 Відкрити KeyCRM', url: SUB_URL }
+  ]] } });
+}
+
 const SPEED_LIMIT_MIN = Math.max(5, Number(ENV.SPEED_ALERT_MINUTES) || 15);
 let fastBusy = false;
 async function fastCheck() {
@@ -439,6 +467,8 @@ async function fastCheck() {
       let msgs = [];
       try { msgs = normMsgs(await internalGet(`/conversations/messages/by_lead/${c.id}`)); } catch (e) { continue; }
       if (!msgs.length) continue;
+      OPS.noteMessages(msgs);
+      DR.measure(c.id, msgs);
       await F.onHistory({ cardId: c.id, messages: msgs });
       recordResponses(c.id, msgs);
       try { await trackPromises(c, msgs); } catch (e) { log('promises', c.id, e.message); }
@@ -452,7 +482,7 @@ async function fastCheck() {
       if (waited < SPEED_LIMIT_MIN || alerted[c.id] === first.at) continue;
       alerted[c.id] = first.at; persist();
       const quote = (last.text || (last.img ? '[фото]' : '')).replace(/\s+/g, ' ').slice(0, 120);
-      try { await tgSend(`⏱ <b>${esc(nm(c))}</b> чекає відповіді ${waited} хв${quote ? `:\n«${esc(quote)}»` : ''}`, null, true); } catch (e) { log('tg', e.message); }
+      try { await phoneAlert(c, msgs, `⏱ <b>${esc(nm(c))}</b> чекає відповіді ${waited} хв${quote ? `:\n«${esc(quote)}»` : ''}`); } catch (e) { log('tg', e.message); }
       await sleep(300);
     }
   } catch (e) { log('fast', e.message); } finally { fastBusy = false; }
@@ -549,6 +579,10 @@ async function weeklyReport() {
     const pct = (x) => (x[0] ? Math.round(100 * x[1] / x[0]) : 0);
     lines.push(`🧪 Нагадування після ціни: A «ескіз сьогодні» ${ab.A[1]}/${ab.A[0]} (${pct(ab.A)}%) · B «частини + відгуки» ${ab.B[1]}/${ab.B[0]} (${pct(ab.B)}%)` + (ab.A[0] >= 15 && ab.B[0] >= 15 ? `\nПереможець поки: ${pct(ab.A) >= pct(ab.B) ? 'A' : 'B'}` : '\nДля висновку треба хоча б по 15 карток на варіант.'));
   }
+  const dr = DR.report(7);
+  if (dr) lines.push(dr);
+  const pending = Object.values(store.scriptRules || {});
+  if (pending.length) lines.push(`📌 Нові правила, ще не перенесені в скрипт (${pending.length}):\n` + pending.slice(0, 8).map((r) => '• ' + esc(r.text)).join('\n'));
   return lines.join('\n\n');
 }
 async function maybeWeekly() {
@@ -606,6 +640,16 @@ async function pollTelegram() {
             const r = await F.setStageManual({ cardId: Number(cardId), key });
             note = `Готово: «${F.STAGE[key].label}»`;
             log('tg set', cardId, key, r && r.card && r.card.key);
+          } else if (act === 'u') {
+            note = await OPS.undoStage(cardId, key);
+          } else if (act === 'rd') {
+            const card = (store.funnelCards || {})[cardId];
+            if (!card) note = 'Картки вже немає у воронці';
+            else {
+              const msgs = normMsgs(await internalGet(`/conversations/messages/by_lead/${cardId}`));
+              await phoneAlert(card, msgs, `🔄 <b>${esc(nm(card))}</b>: інший варіант`, 1);
+              note = 'Надіслав інший варіант';
+            }
           } else if (act === 'x') {
             await F.setFstate(Number(cardId), { suggest: null });
             note = 'Лишив як є';
@@ -613,29 +657,77 @@ async function pollTelegram() {
         } catch (e) { note = 'Помилка: ' + e.message; }
         try {
           await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: note.slice(0, 190) });
-          await tgCall('editMessageReplyMarkup', { chat_id: TG_CHAT, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } });
-          await tgCall('sendMessage', { chat_id: TG_CHAT, text: note, reply_to_message_id: q.message.message_id });
+          if (act !== 'rd') {
+            await tgCall('editMessageReplyMarkup', { chat_id: TG_CHAT, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } });
+            await tgCall('sendMessage', { chat_id: TG_CHAT, text: note, reply_to_message_id: q.message.message_id });
+          }
         } catch (_) { /* ignore */ }
       }
     } catch (e) { log('tg poll', e.message); await sleep(5000); }
   }
 }
 
-// ---------- HTTP (перевірка стану для Railway) ----------
-http.createServer((req, res) => {
-  const body = {
-    ok: !status.lastError,
-    startedAt: new Date(status.startedAt).toISOString(),
-    lastCycleAt: status.lastCycleAt ? new Date(status.lastCycleAt).toISOString() : null,
-    lastOkAt: status.lastOkAt ? new Date(status.lastOkAt).toISOString() : null,
-    lastError: status.lastError || null,
-    cards: status.cards, historyRead: status.read, movedToRemind: status.moved, cycleMinutes: CYCLE_MIN,
-    tickError: store.funnelTickErr || null, putError: store.funnelLastPutErr || null,
-    promisesOpen: Object.values(store.promises || {}).filter((p) => !p.done).length,
-    autoCards: NC.status
-  };
-  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(body, null, 2));
+// ---------- HTTP ----------
+// GET /          — стан сервера (для Railway і самоперевірки).
+// GET /script    — скрипт відповідей (єдине джерело правил) для розширення. Потрібен JARVIS_TOKEN.
+// POST /drafts   — розширення повідомляє чернетку {cardId, text, kind?}: сервер звірить її з відправленим.
+// POST /rules    — нове правило з розширення {text}: потрапляє в промпт одразу і в тижневий звіт «перенести в скрипт».
+const TOKEN = (ENV.JARVIS_TOKEN || '').trim();
+function authed(req) {
+  const h = String(req.headers['x-jarvis-token'] || req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  return TOKEN && h.length === TOKEN.length && require('crypto').timingSafeEqual(Buffer.from(h), Buffer.from(TOKEN));
+}
+function readBody(req) {
+  return new Promise((ok, bad) => {
+    let b = ''; req.on('data', (c) => { b += c; if (b.length > 200000) { bad(new Error('too big')); req.destroy(); } });
+    req.on('end', () => { try { ok(b ? JSON.parse(b) : {}); } catch (e) { bad(e); } });
+  });
+}
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, x-jarvis-token, authorization', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
+function send(res, code, body, type = 'application/json; charset=utf-8') {
+  res.writeHead(code, Object.assign({ 'content-type': type }, CORS));
+  res.end(typeof body === 'string' ? body : JSON.stringify(body, null, 2));
+}
+http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  try {
+    if (req.method === 'OPTIONS') return send(res, 204, '');
+    if (url.pathname === '/script') {
+      if (!authed(req)) return send(res, 401, { error: 'token' });
+      return send(res, 200, DR.rules(), 'text/markdown; charset=utf-8');
+    }
+    if (url.pathname === '/drafts' && req.method === 'POST') {
+      if (!authed(req)) return send(res, 401, { error: 'token' });
+      const b = await readBody(req);
+      if (!b.cardId || !b.text) return send(res, 400, { error: 'cardId, text' });
+      DR.remember(String(b.cardId), b.text, 'ext', b.kind || null);
+      return send(res, 200, { ok: true });
+    }
+    if (url.pathname === '/rules' && req.method === 'POST') {
+      if (!authed(req)) return send(res, 401, { error: 'token' });
+      const b = await readBody(req);
+      const text = String(b.text || '').trim().slice(0, 600);
+      if (!text) return send(res, 400, { error: 'text' });
+      const r = store.scriptRules || (store.scriptRules = {});
+      r[Date.now()] = { text, at: Date.now() }; persist();
+      return send(res, 200, { ok: true, pending: Object.keys(r).length });
+    }
+    const body = {
+      ok: !status.lastError && !Object.keys(OPS.health.problems).length,
+      startedAt: new Date(status.startedAt).toISOString(),
+      lastCycleAt: status.lastCycleAt ? new Date(status.lastCycleAt).toISOString() : null,
+      lastOkAt: status.lastOkAt ? new Date(status.lastOkAt).toISOString() : null,
+      lastError: status.lastError || null,
+      cards: status.cards, historyRead: status.read, movedToRemind: status.moved, cycleMinutes: CYCLE_MIN,
+      tickError: store.funnelTickErr || null, putError: store.funnelLastPutErr || null,
+      promisesOpen: Object.values(store.promises || {}).filter((p) => !p.done).length,
+      health: OPS.health,
+      drafts: Object.assign({}, DR.status, { pendingRules: Object.keys(store.scriptRules || {}).length }),
+      antiNoPickup: NP.status,
+      autoCards: NC.status
+    };
+    return send(res, 200, body);
+  } catch (e) { return send(res, 500, { error: e.message }); }
 }).listen(Number(ENV.PORT) || 3000, () => log('http on', Number(ENV.PORT) || 3000));
 
 // ---------- Старт ----------
@@ -656,4 +748,6 @@ http.createServer((req, res) => {
   setInterval(maybeBrief, 60000);
   setInterval(maybeWeekly, 60000);
   setInterval(maybePromiseAlert, 60000);
+  setTimeout(() => OPS.runHealth(), 2 * 60000);
+  setInterval(() => OPS.runHealth(), 60 * 60000);
 })();
