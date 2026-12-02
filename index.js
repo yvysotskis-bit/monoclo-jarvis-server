@@ -282,7 +282,7 @@ const status = { startedAt: Date.now(), lastCycleAt: 0, lastOkAt: 0, lastError: 
 const nm = (c) => String(c.title || '').replace(F.HOT_MARK, '').replace(/^Чат з\s+/i, '').trim() || `картка ${c.id}`;
 
 // ---------- Чернетки, самоперевірка, журнал автодій, антиневикуп ----------
-const MCTX = { store, persist, keycrm, internalGet, tgSend, esc, log, F, kcTime, nm, kyivParts, status, CYCLE_MIN };
+const MCTX = { store, persist, keycrm, internalGet, normMsgs, tgSend, esc, log, F, kcTime, nm, kyivParts, status, CYCLE_MIN };
 const DR = require('./drafts')(MCTX);
 const NP = require('./np')(MCTX);
 MCTX.np = NP;
