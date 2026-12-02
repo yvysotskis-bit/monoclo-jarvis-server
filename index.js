@@ -274,7 +274,7 @@ function normMsgs(d) {
 }
 
 // ---------- Картки для клієнтів, що пишуть знову ----------
-const NC = require('./newcards')({ store, persist, internalGet, keycrm, normMsgs, kcTime, F, tgSend, esc, log });
+const NC = require('./newcards')({ store, persist, internalGet, keycrm, normMsgs, kcTime, F, tgSend, esc, log, get empty() { return EC; } });
 
 // ---------- Цикл ----------
 const status = { startedAt: Date.now(), lastCycleAt: 0, lastOkAt: 0, lastError: '', cards: 0, read: 0, moved: 0 };
@@ -287,6 +287,7 @@ const DR = require('./drafts')(MCTX);
 const NP = require('./np')(MCTX);
 MCTX.np = NP;
 const OPS = require('./ops')(MCTX);
+const EC = require('./empty')(MCTX);   // порожні чати з самим автопривітанням
 
 async function notifyChanges(before) {
   const { funnelState = {}, funnelCards = {} } = await chrome.storage.local.get(['funnelState', 'funnelCards']);
@@ -331,9 +332,12 @@ async function cycle() {
     let read = 0;
     for (const c of list) {
       try {
-        const msgs = normMsgs(await internalGet(`/conversations/messages/by_lead/${c.id}`));
+        const raw = normMsgs(await internalGet(`/conversations/messages/by_lead/${c.id}`));
+        OPS.noteMessages(raw);
+        EC.note(c, raw);
+        // Автопривітання — не відповідь менеджера: інакше порожній чат їде в «Консультація / бриф».
+        const msgs = EC.real(raw);
         if (msgs.length) {
-          OPS.noteMessages(msgs);
           DR.measure(c.id, msgs);
           await F.onHistory({ cardId: c.id, messages: msgs });
           recordResponses(c.id, msgs);
@@ -354,6 +358,8 @@ async function cycle() {
     status.moved = (t && t.moved) || 0;
     await notifyChanges(before);
     await OPS.digestAuto();
+    await EC.run();
+    await EC.sendDigest();
     await NP.run();
     // Діагностика таймера: чому картки, що чекають на клієнта, ще не в «Нагадуванні».
     try {
@@ -640,6 +646,8 @@ async function pollTelegram() {
             const r = await F.setStageManual({ cardId: Number(cardId), key });
             note = `Готово: «${F.STAGE[key].label}»`;
             log('tg set', cardId, key, r && r.card && r.card.key);
+          } else if (act === 'eu') {
+            note = await EC.undo(cardId);
           } else if (act === 'u') {
             note = await OPS.undoStage(cardId, key);
           } else if (act === 'rd') {
@@ -730,7 +738,8 @@ http.createServer(async (req, res) => {
       health: OPS.health,
       drafts: Object.assign({}, DR.status, { pendingRules: Object.keys(store.scriptRules || {}).length }),
       antiNoPickup: NP.status,
-      autoCards: NC.status
+      autoCards: NC.status,
+      emptyChats: EC.status
     };
     return send(res, 200, body);
   } catch (e) { return send(res, 500, { error: e.message }); }

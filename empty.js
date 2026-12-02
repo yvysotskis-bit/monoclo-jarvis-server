@@ -1,0 +1,124 @@
+// J.A.R.V.I.S · порожні чати: клієнт натиснув рекламу в Instagram, отримав наше автопривітання і нічого не написав.
+// 1) Автопривітання не вважаємо відповіддю менеджера, тож такі чати більше не їдуть у «Консультація / бриф».
+// 2) Якщо за EMPTY_CHATS_HOURS (24 год) клієнт нічого не написав, картку переносимо на закритий етап «Без відповіді».
+// 3) Раз на день у Telegram «🧹 Прибрав порожні чати» з кнопками «↩️ Ім'я».
+// 4) Якщо клієнт напише пізніше, newcards.js повертає цю ж картку в «Новий» замість нової.
+'use strict';
+
+const HOUR = 3600000;
+
+module.exports = function makeEmpty(ctx) {
+  const { store, persist, keycrm, tgSend, esc, log, F, nm, kyivParts } = ctx;
+  const ENV = process.env;
+  const MODE = (ENV.EMPTY_CHATS || 'on').trim();   // on | dry (лише рахувати) | off
+  const WAIT = (Number(ENV.EMPTY_CHATS_HOURS) || 24) * HOUR;
+  const MAX_PER_CYCLE = Number(ENV.EMPTY_CHATS_MAX) || 30;
+  const GREETING_RE = new RegExp(ENV.GREETING_RE || 'раді допомогти з вашим індивідуальним замовленням', 'i');
+  const STAGE_RE = new RegExp(ENV.EMPTY_STAGE_RE || '^\\s*(без відповіді|спам)\\s*$', 'i');
+  const status = { mode: MODE, stage: null, candidates: 0, movedThisCycle: 0, movedTotal: 0, lastError: null };
+
+  const isGreeting = (m) => m.mine !== false && GREETING_RE.test(m.text || '');
+  // Повідомлення без автопривітання: їх і читає логіка воронки.
+  const real = (msgs) => msgs.filter((m) => !isGreeting(m));
+
+  let stageMem = null;
+  async function stageId() {
+    if (stageMem && Date.now() - stageMem.at < 30 * 60000) return stageMem.id;
+    const meta = await F.funnelMeta();
+    const d = await keycrm(`/pipelines/${meta.pipelineId}/statuses?limit=50`);
+    const rows = Array.isArray(d) ? d : (d && d.data) || [];
+    const st = rows.find((s) => STAGE_RE.test(String(s.title || s.name || '')));
+    stageMem = { at: Date.now(), id: st ? st.id : null };
+    status.stage = st ? `${st.id}:${st.title || st.name}` : null;
+    return stageMem.id;
+  }
+
+  // Порожній чат: є наше автопривітання, немає жодного слова клієнта і жодної живої відповіді менеджера.
+  function isEmptyChat(card, msgs) {
+    if (!card || !card.inNew || !['new', 'consult'].includes(card.key)) return false;
+    if (!msgs.some(isGreeting)) return false;
+    if (msgs.some((m) => m.mine === false)) return false;
+    if (real(msgs).length) return false;
+    const first = Math.min(...msgs.map((m) => m.at || Infinity), card.createdAt || Infinity);
+    return Number.isFinite(first) && Date.now() - first >= WAIT;
+  }
+
+  let pending = [];
+  function note(card, msgs) {
+    if ((store.emptyKeep || {})[card.id]) return;   // повернули руками: більше не чіпаємо
+    if (isEmptyChat(card, msgs)) pending.push(card);
+  }
+
+  async function run() {
+    const list = pending; pending = [];
+    status.candidates = list.length; status.movedThisCycle = 0; status.lastError = null;
+    if (MODE === 'off' || !list.length) return;
+    try {
+      const sid = await stageId();
+      if (!sid || MODE === 'dry') { log(`empty-chats: ${list.length} порожніх, ${sid ? 'dry' : 'немає етапу «Без відповіді»'}`); return; }
+      const swept = store.emptySwept || (store.emptySwept = {});
+      const digest = store.emptyDigest || (store.emptyDigest = []);
+      for (const card of list.slice(0, MAX_PER_CYCLE)) {
+        try {
+          await keycrm(`/pipelines/cards/${card.id}`, { method: 'PUT', body: { status_id: sid } });
+          swept[card.id] = { at: Date.now(), from: card.key, fromStatusId: card.statusId, clientId: card.clientId || null, name: nm(card) };
+          digest.push(card.id);
+          delete (store.funnelCards || {})[card.id];
+          status.movedThisCycle++; status.movedTotal++;
+        } catch (e) { status.lastError = `${card.id}: ${e.message}`; log('empty-chats put', card.id, e.message); }
+      }
+      for (const [id, s] of Object.entries(swept)) if (Date.now() - s.at > 60 * 24 * HOUR) delete swept[id];
+      persist();
+      log(`empty-chats: перенесено ${status.movedThisCycle} з ${list.length}`);
+    } catch (e) { status.lastError = e.message; log('empty-chats', e.message); }
+  }
+
+  // Раз на день (9:00–21:00), коли черга вже розібрана.
+  async function sendDigest() {
+    const ids = store.emptyDigest || [];
+    if (!ids.length || status.candidates > status.movedThisCycle) return;
+    const k = kyivParts(Date.now());
+    if (k.h < 9 || k.h >= 21) return;
+    if (store.emptyDigestAt && Date.now() - store.emptyDigestAt < 20 * HOUR) return;
+    const swept = store.emptySwept || {};
+    const rows = ids.map((id) => [id, swept[id]]).filter(([, s]) => s);
+    store.emptyDigest = []; store.emptyDigestAt = Date.now(); persist();
+    if (!rows.length) return;
+    const names = rows.map(([, s]) => s.name);
+    const shown = names.slice(0, 30).map(esc).join(', ') + (names.length > 30 ? ` і ще ${names.length - 30}` : '');
+    const kb = rows.slice(-20).map(([id, s]) => [{ text: `↩️ ${s.name}`.slice(0, 40), callback_data: `eu:${id}` }]);
+    try {
+      await tgSend(`🧹 <b>Прибрав порожні чати: ${rows.length}</b>\nКлієнт отримав автопривітання і за ${Math.round(WAIT / HOUR)} год нічого не написав → «Без відповіді».\n${shown}\n\nЯкщо клієнт напише, картка сама повернеться в «Новий».${kb.length ? ' Помилка? Натисни ім\'я, і я поверну картку.' : ''}`, null, true, kb.length ? { reply_markup: { inline_keyboard: kb } } : {});
+    } catch (e) { log('empty-chats tg', e.message); }
+  }
+
+  async function putBack(id, why) {
+    const s = (store.emptySwept || {})[id];
+    if (!s) return null;
+    const meta = await F.funnelMeta();
+    const to = meta.ids.new || s.fromStatusId;
+    await keycrm(`/pipelines/cards/${id}`, { method: 'PUT', body: { status_id: to } });
+    delete store.emptySwept[id];
+    persist();
+    log('empty-chats back', id, why);
+    return s;
+  }
+
+  // Кнопка «↩️» у Telegram.
+  async function undo(id) {
+    const s = await putBack(id, 'undo');
+    if (!s) return 'Цю картку вже не повернути звідси';
+    (store.emptyKeep || (store.emptyKeep = {}))[id] = Date.now(); persist();
+    return `Повернув «${s.name}» у «Новий»`;
+  }
+
+  // Клієнт написав після перенесення: повертаємо його ж картку замість створення нової.
+  async function revive(clientId) {
+    if (!clientId) return null;
+    const hit = Object.entries(store.emptySwept || {}).find(([, s]) => String(s.clientId) === String(clientId));
+    if (!hit) return null;
+    return putBack(hit[0], 'client wrote');
+  }
+
+  return { real, note, run, sendDigest, undo, revive, status };
+};
