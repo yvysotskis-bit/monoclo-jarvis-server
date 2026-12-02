@@ -95,7 +95,7 @@ module.exports = function makeNewCards(ctx) {
         const back = ctx.empty ? await ctx.empty.revive(c.clientId) : null;
         if (back) {
           store.autoCardsDone[c.clientId] = now; persist();
-          status.created.push(`${name} (повернув з «Без відповіді»)`);
+          status.created.push(`${name} (повернув з «Ігнор»)`);
           made++;
           continue;
         }

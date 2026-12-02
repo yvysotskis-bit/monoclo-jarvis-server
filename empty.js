@@ -1,6 +1,6 @@
 // J.A.R.V.I.S · порожні чати: клієнт натиснув рекламу в Instagram, отримав наше автопривітання і нічого не написав.
 // 1) Автопривітання не вважаємо відповіддю менеджера, тож такі чати більше не їдуть у «Консультація / бриф».
-// 2) Якщо за EMPTY_CHATS_HOURS (24 год) клієнт нічого не написав, картку переносимо на закритий етап «Без відповіді».
+// 2) Якщо за EMPTY_CHATS_HOURS (24 год) клієнт нічого не написав, картку переносимо на етап відмови «Ігнор» (як кнопка «Відхилити лід → Ігнор»).
 // 3) Раз на день у Telegram «🧹 Прибрав порожні чати» з кнопками «↩️ Ім'я».
 // 4) Якщо клієнт напише пізніше, newcards.js повертає цю ж картку в «Новий» замість нової.
 'use strict';
@@ -14,7 +14,7 @@ module.exports = function makeEmpty(ctx) {
   const WAIT = (Number(ENV.EMPTY_CHATS_HOURS) || 24) * HOUR;
   const MAX_PER_CYCLE = Number(ENV.EMPTY_CHATS_MAX) || 30;
   const GREETING_RE = new RegExp(ENV.GREETING_RE || 'раді допомогти з вашим індивідуальним замовленням', 'i');
-  const STAGE_RE = new RegExp(ENV.EMPTY_STAGE_RE || '^\\s*(без відповіді|спам)\\s*$', 'i');
+  const STAGE_RE = new RegExp(ENV.EMPTY_STAGE_RE || '^\\s*(ігнор|без відповіді)\\s*$', 'i');
   const status = { mode: MODE, stage: null, candidates: 0, movedThisCycle: 0, movedTotal: 0, lastError: null };
 
   const isGreeting = (m) => m.mine !== false && GREETING_RE.test(m.text || '');
@@ -22,6 +22,7 @@ module.exports = function makeEmpty(ctx) {
   const real = (msgs) => msgs.filter((m) => !isGreeting(m));
 
   let stageMem = null;
+  let stageName = 'Ігнор';
   async function stageId() {
     if (stageMem && Date.now() - stageMem.at < 30 * 60000) return stageMem.id;
     const meta = await F.funnelMeta();
@@ -29,6 +30,7 @@ module.exports = function makeEmpty(ctx) {
     const rows = Array.isArray(d) ? d : (d && d.data) || [];
     const st = rows.find((s) => STAGE_RE.test(String(s.title || s.name || '')));
     stageMem = { at: Date.now(), id: st ? st.id : null };
+    stageName = st ? String(st.title || st.name) : 'Ігнор';
     status.stage = st ? `${st.id}:${st.title || st.name}` : null;
     return stageMem.id;
   }
@@ -55,7 +57,7 @@ module.exports = function makeEmpty(ctx) {
     if (MODE === 'off' || !list.length) return;
     try {
       const sid = await stageId();
-      if (!sid || MODE === 'dry') { log(`empty-chats: ${list.length} порожніх, ${sid ? 'dry' : 'немає етапу «Без відповіді»'}`); return; }
+      if (!sid || MODE === 'dry') { log(`empty-chats: ${list.length} порожніх, ${sid ? 'dry' : 'немає етапу «Ігнор»'}`); return; }
       const swept = store.emptySwept || (store.emptySwept = {});
       const digest = store.emptyDigest || (store.emptyDigest = []);
       for (const card of list.slice(0, MAX_PER_CYCLE)) {
@@ -88,7 +90,7 @@ module.exports = function makeEmpty(ctx) {
     const shown = names.slice(0, 30).map(esc).join(', ') + (names.length > 30 ? ` і ще ${names.length - 30}` : '');
     const kb = rows.slice(-20).map(([id, s]) => [{ text: `↩️ ${s.name}`.slice(0, 40), callback_data: `eu:${id}` }]);
     try {
-      await tgSend(`🧹 <b>Прибрав порожні чати: ${rows.length}</b>\nКлієнт отримав автопривітання і за ${Math.round(WAIT / HOUR)} год нічого не написав → «Без відповіді».\n${shown}\n\nЯкщо клієнт напише, картка сама повернеться в «Новий».${kb.length ? ' Помилка? Натисни ім\'я, і я поверну картку.' : ''}`, null, true, kb.length ? { reply_markup: { inline_keyboard: kb } } : {});
+      await tgSend(`🧹 <b>Прибрав порожні чати: ${rows.length}</b>\nКлієнт отримав автопривітання і за ${Math.round(WAIT / HOUR)} год нічого не написав → «${esc(stageName)}».\n${shown}\n\nЯкщо клієнт напише, картка сама повернеться в «Новий».${kb.length ? ' Помилка? Натисни ім\'я, і я поверну картку.' : ''}`, null, true, kb.length ? { reply_markup: { inline_keyboard: kb } } : {});
     } catch (e) { log('empty-chats tg', e.message); }
   }
 
