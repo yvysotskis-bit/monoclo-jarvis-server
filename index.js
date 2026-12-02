@@ -746,6 +746,9 @@ http.createServer(async (req, res) => {
 }).listen(Number(ENV.PORT) || 3000, () => log('http on', Number(ENV.PORT) || 3000));
 
 // ---------- Старт ----------
+// Railway зупиняє старий контейнер через SIGTERM під час деплою: зберігаємо стан і виходимо з кодом 0,
+// інакше npm пише «command failed» і Railway шле лист «Deployment crashed».
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { fs.writeFileSync(STATE_FILE, JSON.stringify(store)); } catch (_) { /* ignore */ } process.exit(0); });
 (async () => {
   const missing = ['KEYCRM_API_KEY', 'KEYCRM_USER', 'KEYCRM_PASS'].filter((k) => !ENV[k]);
   if (missing.length) log('УВАГА: не задано', missing.join(', '));
