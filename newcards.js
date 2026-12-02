@@ -91,6 +91,14 @@ module.exports = function makeNewCards(ctx) {
         if (last.at && last.at < since) { skip('давно'); continue; }
         if (made >= MAX_PER_CYCLE) { skip('ліміт циклу'); continue; }
         const name = c.name || `клієнт ${c.clientId}`;
+        // Картку прибрали як порожній чат, а тепер клієнт написав: повертаємо її ж у «Новий».
+        const back = ctx.empty ? await ctx.empty.revive(c.clientId) : null;
+        if (back) {
+          store.autoCardsDone[c.clientId] = now; persist();
+          status.created.push(`${name} (повернув з «Без відповіді»)`);
+          made++;
+          continue;
+        }
         const body = {
           title: `Чат з ${name}`,
           pipeline_id: meta.pipelineId,
