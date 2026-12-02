@@ -8,11 +8,12 @@
 const HOUR = 3600000;
 
 module.exports = function makeEmpty(ctx) {
-  const { store, persist, keycrm, tgSend, esc, log, F, nm, kyivParts } = ctx;
+  const { store, persist, keycrm, tgSend, esc, log, F, nm, kyivParts, internalGet, normMsgs, kcTime } = ctx;
   const ENV = process.env;
   const MODE = (ENV.EMPTY_CHATS || 'on').trim();   // on | dry (лише рахувати) | off
   const WAIT = (Number(ENV.EMPTY_CHATS_HOURS) || 24) * HOUR;
-  const MAX_PER_CYCLE = Number(ENV.EMPTY_CHATS_MAX) || 30;
+  const MAX_PER_CYCLE = Number(ENV.EMPTY_CHATS_MAX) || 60;
+  const BACKLOG_READS = Number(ENV.EMPTY_BACKLOG_READS) || 60;   // скільки старих карток поза основним циклом читати за раз
   const GREETING_RE = new RegExp(ENV.GREETING_RE || 'раді допомогти з вашим індивідуальним замовленням', 'i');
   const STAGE_RE = new RegExp(ENV.EMPTY_STAGE_RE || '^\\s*(ігнор|без відповіді)\\s*$', 'i');
   const status = { mode: MODE, stage: null, candidates: 0, movedThisCycle: 0, movedTotal: 0, lastError: null };
@@ -51,7 +52,43 @@ module.exports = function makeEmpty(ctx) {
     if (isEmptyChat(card, msgs)) pending.push(card);
   }
 
+  // Основний цикл бачить лише 200 відкритих карток. Тут окремо гортаємо старші за добу «Новий» і «Консультація / бриф».
+  async function backlog() {
+    const meta = await F.funnelMeta();
+    const ids = ['new', 'consult'].map((k) => meta.ids[k]).filter(Boolean);
+    if (!ids.length) return;
+    const checked = store.emptyChecked || (store.emptyChecked = {});
+    for (const [id, t] of Object.entries(checked)) if (Date.now() - t > 24 * HOUR) delete checked[id];
+    const seen = new Set(pending.map((c) => String(c.id)));
+    const keep = store.emptyKeep || {};
+    const until = new Date(Date.now() - WAIT).toISOString().slice(0, 19).replace('T', ' ');
+    const from = new Date(Date.now() - 120 * 24 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
+    let reads = 0;
+    for (let page = 1; page <= 6 && reads < BACKLOG_READS; page++) {
+      const q = `filter[pipeline_id]=${meta.pipelineId}&filter[status_id]=${encodeURIComponent(ids.join(','))}&filter[created_between]=${encodeURIComponent(from + ', ' + until)}`;
+      const d = await keycrm(`/pipelines/cards?limit=50&page=${page}&include=contact&${q}`);
+      const rows = Array.isArray(d) ? d : (d && d.data) || [];
+      for (const c of rows) {
+        if (reads >= BACKLOG_READS) break;
+        const id = String(c.id);
+        if (seen.has(id) || checked[id] || keep[id]) continue;
+        const key = meta.byId[c.status_id];
+        const card = { id: c.id, title: c.title || '', key, inNew: true, statusId: c.status_id, clientId: (c.contact && (c.contact.client_id || (c.contact.client && c.contact.client.id))) || null, createdAt: kcTime(c.created_at) };
+        let msgs = [];
+        try { msgs = normMsgs(await internalGet(`/conversations/messages/by_lead/${c.id}`)); } catch (e) { continue; }
+        reads++;
+        seen.add(id);
+        if (isEmptyChat(card, msgs)) pending.push(card); else checked[id] = Date.now();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      if (rows.length < 50) break;
+    }
+    status.backlogReads = reads;
+    persist();
+  }
+
   async function run() {
+    if (MODE !== 'off') { try { await backlog(); } catch (e) { log('empty-chats backlog', e.message); } }
     const list = pending; pending = [];
     status.candidates = list.length; status.movedThisCycle = 0; status.lastError = null;
     if (MODE === 'off' || !list.length) return;
