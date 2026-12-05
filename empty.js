@@ -87,7 +87,39 @@ module.exports = function makeEmpty(ctx) {
     persist();
   }
 
+  // Етап порожніх чатів змінили (напр. «Ігнор» → «Спам»): картки, які бот переніс раніше, переводимо в новий етап.
+  // Чіпаємо лише ті, що досі стоять у старому етапі бота; якщо менеджер їх кудись переніс, лишаємо.
+  const OLD_STAGE_RE = new RegExp(ENV.EMPTY_OLD_STAGE_RE || '^\\s*(ігнор|без відповіді|спам)\\s*$', 'i');
+  const RESTAGE_PER_CYCLE = Number(ENV.EMPTY_RESTAGE_MAX) || 30;
+  async function restage() {
+    const swept = store.emptySwept || {};
+    const todo = Object.entries(swept).filter(([, s]) => !s.restageDone);
+    if (!todo.length) return;
+    const sid = await stageId();
+    if (!sid) return;
+    const meta = await F.funnelMeta();
+    const d = await keycrm(`/pipelines/${meta.pipelineId}/statuses?limit=50`);
+    const rows = Array.isArray(d) ? d : (d && d.data) || [];
+    const oldIds = new Set(rows.filter((r) => String(r.id) !== String(sid) && OLD_STAGE_RE.test(String(r.title || r.name || ''))).map((r) => String(r.id)));
+    let moved = 0, kept = 0;
+    for (const [id, s] of todo.slice(0, RESTAGE_PER_CYCLE)) {
+      if (String(s.stageId) === String(sid)) { s.restageDone = true; continue; }
+      try {
+        const c = await keycrm(`/pipelines/cards/${id}`);
+        const cur = String((c && (c.status_id || (c.data && c.data.status_id))) || '');
+        if (cur && oldIds.has(cur)) { await keycrm(`/pipelines/cards/${id}`, { method: 'PUT', body: { status_id: sid } }); moved++; }
+        else kept++;
+        s.stageId = sid; s.restageDone = true;
+      } catch (e) { log('empty-chats restage', id, e.message); }
+    }
+    status.restaged = (status.restaged || 0) + moved;
+    status.restageLeft = Object.values(swept).filter((s) => !s.restageDone).length;
+    persist();
+    log(`empty-chats: переведено в «${stageName}» ${moved}, не чіпав (вже там або менеджер переніс) ${kept}, залишилось ${status.restageLeft}`);
+  }
+
   async function run() {
+    if (MODE === 'on') { try { await restage(); } catch (e) { log('empty-chats restage', e.message); } }
     if (MODE !== 'off') { try { await backlog(); } catch (e) { log('empty-chats backlog', e.message); } }
     const list = pending; pending = [];
     status.candidates = list.length; status.movedThisCycle = 0; status.lastError = null;
@@ -100,7 +132,7 @@ module.exports = function makeEmpty(ctx) {
       for (const card of list.slice(0, MAX_PER_CYCLE)) {
         try {
           await keycrm(`/pipelines/cards/${card.id}`, { method: 'PUT', body: { status_id: sid } });
-          swept[card.id] = { at: Date.now(), from: card.key, fromStatusId: card.statusId, clientId: card.clientId || null, name: nm(card) };
+          swept[card.id] = { at: Date.now(), stageId: sid, restageDone: true, from: card.key, fromStatusId: card.statusId, clientId: card.clientId || null, name: nm(card) };
           digest.push(card.id);
           delete (store.funnelCards || {})[card.id];
           status.movedThisCycle++; status.movedTotal++;
