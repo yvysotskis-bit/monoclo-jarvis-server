@@ -288,6 +288,7 @@ const NP = require('./np')(MCTX);
 MCTX.np = NP;
 const OPS = require('./ops')(MCTX);
 const EC = require('./empty')(MCTX);   // порожні чати з самим автопривітанням
+const AC = require('./adclients')(MCTX); // клієнти, що прийшли в Директ з реклами (для звіту n8n)
 
 async function notifyChanges(before) {
   const { funnelState = {}, funnelCards = {} } = await chrome.storage.local.get(['funnelState', 'funnelCards']);
@@ -680,6 +681,7 @@ async function pollTelegram() {
 // GET /script    — скрипт відповідей (єдине джерело правил) для розширення. Потрібен JARVIS_TOKEN.
 // POST /drafts   — розширення повідомляє чернетку {cardId, text, kind?}: сервер звірить її з відправленим.
 // POST /rules    — нове правило з розширення {text}: потрапляє в промпт одразу і в тижневий звіт «перенести в скрипт».
+// POST /ad-clients — n8n: {clients:[id…]} → хто з них бачив рекламне автопривітання (Директ з реклами).
 const TOKEN = (ENV.JARVIS_TOKEN || '').trim();
 function authed(req) {
   const h = String(req.headers['x-jarvis-token'] || req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -717,6 +719,12 @@ http.createServer(async (req, res) => {
       if (!b.sent) return send(res, 400, { error: 'sent' });
       return send(res, 200, { ok: true, ratio: DR.recordEdit(b) });
     }
+    if (url.pathname === '/ad-clients' && req.method === 'POST') {
+      if (!authed(req)) return send(res, 401, { error: 'token' });
+      const b = await readBody(req);
+      if (!Array.isArray(b.clients)) return send(res, 400, { error: 'clients' });
+      return send(res, 200, await AC.check(b.clients.slice(0, 5000)));
+    }
     if (url.pathname === '/rules' && req.method === 'POST') {
       if (!authed(req)) return send(res, 401, { error: 'token' });
       const b = await readBody(req);
@@ -739,7 +747,8 @@ http.createServer(async (req, res) => {
       drafts: Object.assign({}, DR.status, { pendingRules: Object.keys(store.scriptRules || {}).length }),
       antiNoPickup: NP.status,
       autoCards: NC.status,
-      emptyChats: EC.status
+      emptyChats: EC.status,
+      adClients: AC.status
     };
     return send(res, 200, body);
   } catch (e) { return send(res, 500, { error: e.message }); }
