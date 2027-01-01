@@ -17,11 +17,16 @@ module.exports = function makeNewCards(ctx) {
   const pick = (...v) => v.find((x) => x !== undefined && x !== null && x !== '');
   const listOf = (d) => (Array.isArray(d) ? d : Array.isArray(d && d.data) ? d.data : d && d.data && Array.isArray(d.data.data) ? d.data.data : []);
 
+  const channelKind = {};
   let channelsMem = null;
   async function monocloChannels() {
     if (channelsMem && Date.now() - channelsMem.at < 6 * 3600 * 1000) return channelsMem.ids;
     const rows = listOf(await internalGet('/conversations/channels'));
     const ids = new Set(rows.filter((c) => CHANNEL_RE.test(`${c.name || ''} ${c.title || ''} ${c.alias || ''} ${c.username || ''}`)).map((c) => String(c.id)));
+    for (const c of rows) {
+      const n = `${c.name || ''} ${c.title || ''}`;
+      channelKind[String(c.id)] = /instagram/i.test(n) ? 'instagram' : /telegram/i.test(n) ? 'telegram' : /facebook/i.test(n) ? 'facebook' : 'other';
+    }
     channelsMem = { at: Date.now(), ids };
     status.channels = rows.map((c) => `${c.id}:${c.name || c.title || ''}${ids.has(String(c.id)) ? ' ✓' : ''}`);
     return ids;
@@ -75,8 +80,11 @@ module.exports = function makeNewCards(ctx) {
       }
       if (rows[0] && !status.probe) status.probe = Object.keys(rows[0]).slice(0, 40);
       let made = 0;
+      // Канал клієнта потрібен, щоб рахувати 7-денне вікно лише для Instagram і Facebook.
+      const kinds = store.clientChannel || (store.clientChannel = {});
       for (const raw of rows) {
         const c = convFields(raw);
+        if (c.clientId && channelKind[c.channelId]) kinds[c.clientId] = channelKind[c.channelId];
         if (!c.channelId || !channels.has(c.channelId)) { skip('не Monoclo'); continue; }
         if (!c.clientId) { skip('без client_id'); if (!status.probeContact && raw.contact) status.probeContact = Object.keys(raw.contact).slice(0, 40); continue; }
         if (c.at && c.at < since) { skip('давно'); continue; }
@@ -119,7 +127,7 @@ module.exports = function makeNewCards(ctx) {
       status.error = e.message;
       log('auto-cards error:', e.message);
     }
-    log('auto-cards ' + JSON.stringify({ created: status.created, skipped: status.skipped, error: status.error, probe: status.probe, probeContact: status.probeContact, channels: status.channels }));
+    log('auto-cards ' + JSON.stringify({ created: status.created.length, skipped: status.skipped, error: status.error }));
     return status;
   }
 
