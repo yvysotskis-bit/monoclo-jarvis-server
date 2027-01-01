@@ -134,3 +134,6 @@ test('розширення: відкритий чат з «дякую» не в�
   await open('Дякую, подумаю'); assert.equal(w.store.funnelCards[1].key, 'remind');
   await open('А чорне є?'); assert.equal(w.store.funnelCards[1].key, 'price');
 });
+test('етап: отримані 300 грн є початком ескізу, як і давні 200', () => {
+  assert.ok(mine('300 грн отримав, дякую').includes('sketch')); assert.ok(mine('200 грн отримав, дякую').includes('sketch'));
+});

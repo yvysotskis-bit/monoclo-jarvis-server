@@ -66,3 +66,9 @@ test('самоперевірка: називає вимкнені функції
   assert.ok(list.some((x) => x.vars.includes('BRAIN_TOKEN')));
   assert.deepEqual(missingFeatures({ ANTHROPIC_API_KEY: 'x', NP_API_KEY: 'x', BRAIN_URL: 'x', BRAIN_TOKEN: 'x', JARVIS_TOKEN: 'x' }), []);
 });
+test('передоплата за ескіз: 300 грн проходить, стара сума 200 грн дає попередження', () => {
+  const ids = (t) => lint(t).map((x) => x.id);
+  assert.deepEqual(ids('Передоплата за ескіз 300 грн. Надіслати реквізити?'), []);
+  assert.deepEqual(ids('Передоплата 200 грн, і дизайнер починає. Надіслати реквізити?'), ['old_prepay']);
+  assert.deepEqual(ids('Рукав додає 200 грн. Додаємо принт на рукав?'), []);
+});

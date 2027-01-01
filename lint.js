@@ -8,6 +8,7 @@ const RULES = [
   { id: 'dash', test: (t) => /[—–]/.test(t), msg: 'довге тире' },
   { id: 'russian', test: (t) => /[ыэъё]/i.test(t), msg: 'російські літери' },
   { id: 'question', test: (t) => !/\?\s*[^?]{0,60}$/.test(t.replace(/\[уточнити[^\]]*\]/gi, '').trim()), msg: 'немає питання наприкінці' },
+  { id: 'old_prepay', test: (t) => /передоплат\S*[^.!?\d]{0,25}200\s*грн/i.test(t), msg: 'передоплата тепер 300 грн, а не 200' },
   { id: 'emoji', test: (t) => (t.match(/\p{Extended_Pictographic}/gu) || []).length > 3, msg: 'забагато емодзі' },
   { id: 'donate', test: (t) => /донат|ЗСУ|збір на/i.test(t), msg: 'згадано донати чи збори' },
   { id: 'we_actions', test: (t) => /(^|[^\p{L}])ми\s+(передамо|надішлемо|перевіримо|відправимо|оформимо)/iu.test(t), msg: '«ми» замість «я» про власні дії' }
@@ -28,7 +29,7 @@ function contextRules(t, ctx = {}) {
   if (/знижк|-\s?\d+\s?%|промокод/i.test(t) && !forReview && !/\[уточнити/i.test(t)) out.push({ id: 'discount', msg: 'знижка без погодження' });
   if (/(сьогодні|завтра)\s+(відправ|надішл|буде готов)/i.test(t) && !/\[уточнити/i.test(t)) out.push({ id: 'urgent', msg: 'обіцянка терміну без підтвердження' });
   const prices = (t.match(/\b\d[\d\s]{2,5}(?=\s*(грн|₴))/g) || []).map((x) => Number(x.replace(/\s/g, '')));
-  const known = new Set([1450, 2450, 950, 1350, 1550, 1899, 999, 299, 200, 150, 817, 490, 350, 245, 483, 290, 207, 145]);
+  const known = new Set([1450, 2450, 950, 1350, 1550, 1899, 999, 300, 299, 200, 150, 817, 490, 350, 245, 483, 290, 207, 145]);
   const odd = prices.filter((p) => !known.has(p));
   if (odd.length && !ctx.catalogPrices) out.push({ id: 'price', msg: `неперевірена ціна ${odd.join(', ')} грн` });
   return out;
