@@ -93,7 +93,7 @@ module.exports = function makeNp(ctx) {
         if (!seen[o.id]) {
           seen[o.id] = Date.now();
           const r = risky[digits(phone)];
-          if (!first && r) warn.push(`⚠️ <b>${esc(name)}</b>: нове замовлення №${o.id}. ${fmtDay(r.at)} була відмова від посилки (№${r.orderId}). Умови оплати краще погодити самому: повна передоплата або передоплата 200 грн.`);
+          if (!first && r) warn.push(`⚠️ <b>${esc(name)}</b>: нове замовлення №${o.id}. ${fmtDay(r.at)} була відмова від посилки (№${r.orderId}). Умови оплати краще погодити самому: повна передоплата або передоплата 300 грн.`);
         }
         const ttn = String(pick(sh.tracking_code, sh.ttn, '') || '').replace(/\s/g, '');
         if (/^\d{14}$/.test(ttn)) docs.push({ ttn, phone: digits(phone) ? '380' + digits(phone) : '', orderId: o.id, name });

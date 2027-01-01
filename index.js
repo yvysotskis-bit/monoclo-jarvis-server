@@ -148,13 +148,14 @@ globalThis.buildBriefing = buildBriefing;
 globalThis.generate = generate;
 
 // ---------- Логіка воронки з розширення ----------
-const FUNNEL_EXPORTS = 'syncFunnel, onHistory, funnelTick, setStageManual, fstate, setFstate, funnelMeta, funnelStatsText, STAGE, OPEN_KEYS, REASON_LABEL, HOT_MARK, nameKey';
+const FUNNEL_EXPORTS = 'syncFunnel, onHistory, funnelTick, setStageManual, fstate, setFstate, funnelMeta, funnelStatsText, STAGE, OPEN_KEYS, REASON_LABEL, HOT_MARK, nameKey, dismissSuggest, lossFor, NEEDS_REPLY';
 const funnelSrc = fs.readFileSync(path.join(__dirname, 'funnel.js'), 'utf8') + `\n;globalThis.__F = { ${FUNNEL_EXPORTS} };\n`;
 vm.runInThisContext(funnelSrc, { filename: 'funnel.js' });
 const F = globalThis.__F;
 
 // ---------- Обіцянки клієнтам (спільний promises.js з розширення) ----------
 const PR = require('./promises.js');
+const W = require('./waiting');
 const PROMISE_TIME = (ENV.PROMISE_TIME || '18:00').trim();
 
 // Нові обіцянки менеджерів у переписці картки + автоматичне закриття, коли менеджер згодом відповів.
@@ -287,12 +288,13 @@ const DR = require('./drafts')(MCTX);
 const NP = require('./np')(MCTX);
 MCTX.np = NP;
 const OPS = require('./ops')(MCTX);
+const OPS_FEATURES = require('./ops').missingFeatures;
 const EC = require('./empty')(MCTX);   // порожні чати з самим автопривітанням
 const AC = require('./adclients')(MCTX); // клієнти, що прийшли в Директ з реклами (для звіту n8n)
 
 async function notifyChanges(before) {
   const { funnelState = {}, funnelCards = {} } = await chrome.storage.local.get(['funnelState', 'funnelCards']);
-  const reminds = [];
+  const reminds = [], asks = [], complaints = [];
   for (const [id, st] of Object.entries(funnelState)) {
     const card = funnelCards[id];
     if (!card) continue;
@@ -302,15 +304,34 @@ async function notifyChanges(before) {
       const label = F.STAGE[st.suggest].label;
       const why = st.reasonQuote ? `Клієнт написав: «${esc(st.reasonQuote)}»` : st.suggest === 'paid' ? 'Схоже, клієнт оплатив.' : '3 нагадування без відповіді.';
       const btn = st.suggest === 'paid' ? `✅ Оплачено` : `✖️ Закрити: ${label}`;
-      try {
-        await tgSend(`🎯 <b>${esc(nm(card))}</b>\n${why}\nПеревести картку в «${esc(label)}»?`, null, true, {
-          reply_markup: { inline_keyboard: [[{ text: btn, callback_data: `s:${id}:${st.suggest}` }, { text: 'Лишити', callback_data: `x:${id}` }]] }
-        });
-      } catch (e) { log('tg', e.message); }
+      asks.push({ name: nm(card), why, label, btn, id, key: st.suggest });
     }
+    // Нова скарга: окреме сповіщення, не чекаючи ранкового списку.
+    const o = st.outcome || {};
+    if (o.kind === 'complaint' && o.at > (st.complaintSentAt || 0) && o.at > Date.now() - 2 * 86400000) complaints.push({ id, card, o });
     // Щойно перейшла в «Нагадування».
     const prevCard = before.cards[id];
     if (card.key === 'remind' && prevCard && prevCard.key !== 'remind') reminds.push(card);
+  }
+  if (complaints.length && isAwake()) {
+    for (const c of complaints.slice(0, 5)) {
+      try {
+        await tgSend(`🚨 <b>Скарга: ${esc(nm(c.card))}</b>\n«${esc(c.o.quote)}»`, null, true, { reply_markup: { inline_keyboard: [[{ text: '✅ Уже відповів', callback_data: `wd:${c.id}` }, { text: '💬 Відкрити KeyCRM', url: SUB_URL }]] } });
+        await F.setFstate(c.id, { complaintSentAt: c.o.at });
+      } catch (e) { log('tg', e.message); }
+    }
+  }
+  // Кілька пропозицій одразу не розсипаємо на окремі повідомлення: вони прийдуть разом у ранковому списку.
+  if (asks.length <= 3) {
+    for (const a of asks) {
+      try {
+        await tgSend(`🎯 <b>${esc(a.name)}</b>\n${a.why}\nПеревести картку в «${esc(a.label)}»?`, null, true, {
+          reply_markup: { inline_keyboard: [[{ text: a.btn, callback_data: `s:${a.id}:${a.key}` }, { text: 'Лишити', callback_data: `x:${a.id}` }]] }
+        });
+      } catch (e) { log('tg', e.message); }
+    }
+  } else {
+    try { await tgSend(`🎯 Знайшов ${asks.length} карток, які можна закрити або позначити оплаченими. Вони будуть у ранковому списку.`); } catch (e) { log('tg', e.message); }
   }
   if (reminds.length) {
     try { await tgSend(reminderDigest(reminds), null, true); } catch (e) { log('tg', e.message); }
@@ -403,6 +424,9 @@ function workStart(ts) {
   const minsToTen = ((WORK_FROM - k.h + 24) % 24) * 60 - k.m;
   return ts + minsToTen * 60000;
 }
+// Найближчі 9:00 за Києвом: до ранкового списку о 9:30.
+function nextMorning(now = Date.now()) { const k = kyivParts(now); return now + (((9 - k.h + 24) % 24) || 24) * 3600000 - k.m * 60000; }
+const isAwake = () => { const k = kyivParts(Date.now()); return k.h >= 9 && k.h < 21; };
 const isWorkNow = () => { const k = kyivParts(Date.now()); return k.h >= WORK_FROM && k.h < WORK_TO; };
 
 // ---------- Імена менеджерів ----------
@@ -481,6 +505,9 @@ async function fastCheck() {
       try { await trackPromises(c, msgs); } catch (e) { log('promises', c.id, e.message); }
       const last = msgs[msgs.length - 1];
       if (last.mine !== false) continue;
+      const now0 = (store.funnelState || {})[c.id] || {};
+      if (now0.outcome && !F.NEEDS_REPLY.includes(now0.outcome.kind)) continue;   // «дякую» чи «подумаю»: відповідати нема на що
+      if ((now0.handledAt || 0) >= last.at) continue;
       // Перша репліка клієнта в поточному «очікуванні».
       let i = msgs.length - 1; while (i > 0 && msgs[i - 1].mine === false) i--;
       const first = msgs[i];
@@ -511,7 +538,7 @@ function abText(variant, card) {
     const part = total ? `Оплатити можна частинами monobank, наприклад ${Math.round(total / 10)} грн на місяць, 10 платежів без переплати. ` : '';
     return `Добрий день! Ще думаєте над ${it.inst} зі своїм принтом? ${part}А ось відгуки тих, хто вже замовив свій принт: https://monoclo.com.ua/pages/reviews. Запустимо ескіз?`;
   }
-  return `Добрий день! Нагадаю про ${it.acc} 🖤 Дизайнер може взятися за ескіз уже сьогодні: передоплата 200 грн, і якщо ескіз не сподобається, я поверну її. Починаємо?`;
+  return `Добрий день! Нагадаю про ${it.acc} 🖤 Дизайнер може взятися за ескіз уже сьогодні: передоплата 300 грн, і якщо ескіз не сподобається, я поверну її. Починаємо?`;
 }
 
 // Картки, що вже стоять у «Нагадуванні» після ціни без тесту: роздаємо варіанти по черзі.
@@ -529,13 +556,25 @@ async function abBackfill() {
   return n;
 }
 
+// Текст нагадування: після ціни варіант A/B, далі інший варіант; на решті етапів свій короткий текст лише для першого разу.
+function remindText(card, st) {
+  const n = st.nudges || 0;
+  if (st.prev === 'price' || (!st.prev && st.abVar)) return n === 0 ? abText(st.abVar || 'A', card) : n === 1 ? abText(st.abVar === 'B' ? 'A' : 'B', card) : '';
+  return n === 0 ? W.STAGE_TEXT[st.prev] || '' : '';
+}
+
 function reminderDigest(cards) {
   const st = store.funnelState || {};
   const blocks = cards.map((c) => {
-    const v = (st[c.id] || {}).abVar;
-    return v ? `<b>${esc(nm(c))}</b> · варіант ${v}\n<code>${esc(abText(v, c))}</code>` : `<b>${esc(nm(c))}</b>`;
+    const s0 = st[c.id] || {};
+    const text = remindText(c, s0), left = W.windowText(s0, (store.clientChannel || {})[c.clientId], Date.now());
+    return `<b>${esc(nm(c))}</b>${s0.abVar ? ` · варіант ${s0.abVar}` : ''}${left ? `\n${left}` : ''}${text ? `\n<code>${esc(text)}</code>` : ''}`;
   });
-  return `⏰ <b>Нагадати сьогодні</b> (мовчать понад добу після нашої відповіді). Текст натисни, щоб скопіювати:\n\n${blocks.join('\n\n')}`;
+  // Telegram приймає до 4000 символів: зайві картки будуть у ранковому списку.
+  const shown = []; let size = 0;
+  for (const b of blocks) { if (size + b.length > 3500) break; shown.push(b); size += b.length + 2; }
+  const rest = blocks.length - shown.length;
+  return `⏰ <b>Нагадати сьогодні</b> (мовчать після нашої відповіді). Текст натисніть, щоб скопіювати:\n\n${shown.join('\n\n')}${rest ? `\n\n… і ще ${rest}, вони будуть у ранковому списку` : ''}`;
 }
 
 // ---------- Тижневий звіт ----------
@@ -614,11 +653,15 @@ async function maybeBrief() {
   if (store.briefDay === day || hm < want) return;
   store.briefDay = day; persist();
   try {
-    const text = await globalThis.buildBriefing();
+    const lists = W.render(W.collect({ cards: Object.values(store.funnelCards || {}), state: store.funnelState || {}, now: Date.now(), channels: store.clientChannel || {} }),
+      { now: Date.now(), nm, textFor: remindText, stageLabel: (k) => (F.STAGE[k] ? F.STAGE[k].label : k) });
+    for (const m of lists) await tgSend(m.text, null, true, { reply_markup: { inline_keyboard: m.keyboard } });
+    const off = OPS_FEATURES(ENV);
+    const offText = off.length ? `⚙️ <b>Вимкнено:</b>\n${off.map((f) => `• ${esc(f.name)} (немає ${f.vars.join(', ')})`).join('\n')}` : '';
     const stats = await F.funnelStatsText().catch(() => '');
     const prom = await promisesBrief().catch(() => '');
-    const body = [text.trim(), prom].filter(Boolean).join('\n\n');
-    await tgSend(`${body}${stats ? `\n\n<i>${esc(stats)}</i>` : ''}`, null, true);
+    const body = [lists.length ? '' : '🎯 <b>Воронка Monoclo</b>\nУсі картки на своїх місцях.', prom, offText].filter(Boolean).join('\n\n');
+    if (body || stats) await tgSend(`${body}${stats ? `\n\n<i>${esc(stats)}</i>` : ''}`, null, true);
   } catch (e) { log('brief', e.message); }
 }
 
@@ -660,14 +703,25 @@ async function pollTelegram() {
               note = 'Надіслав інший варіант';
             }
           } else if (act === 'x') {
-            await F.setFstate(Number(cardId), { suggest: null });
-            note = 'Лишив як є';
+            await F.dismissSuggest(Number(cardId));
+            note = 'Лишив як є, більше про це не питатиму';
+          } else if (act === 'wd' || act === 'wz' || act === 'wc') {
+            const card = (store.funnelCards || {})[cardId];
+            if (!card) note = 'Картки вже немає у воронці';
+            else if (act === 'wd') { await F.setFstate(Number(cardId), { handledAt: Date.now() }); note = `Прибрав зі списку: ${nm(card)}`; }
+            else if (act === 'wz') { await F.setFstate(Number(cardId), { snoozeUntil: nextMorning() }); note = `Нагадаю завтра: ${nm(card)}`; }
+            else {
+              const s0 = (store.funnelState || {})[cardId] || {};
+              const to = F.lossFor(s0.prev || card.key, s0.reason);
+              await F.setStageManual({ cardId: Number(cardId), key: to });
+              note = `Закрив «${nm(card)}»: ${F.STAGE[to].label}`;
+            }
           }
         } catch (e) { note = 'Помилка: ' + e.message; }
         try {
           await tgCall('answerCallbackQuery', { callback_query_id: q.id, text: note.slice(0, 190) });
-          if (act !== 'rd') {
-            await tgCall('editMessageReplyMarkup', { chat_id: TG_CHAT, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } });
+          if (act !== 'rd' && !note.startsWith('Помилка')) {
+            await tgCall('editMessageReplyMarkup', { chat_id: TG_CHAT, message_id: q.message.message_id, reply_markup: { inline_keyboard: W.dropRow(((q.message || {}).reply_markup || {}).inline_keyboard, q.data) } });
             await tgCall('sendMessage', { chat_id: TG_CHAT, text: note, reply_to_message_id: q.message.message_id });
           }
         } catch (_) { /* ignore */ }
@@ -750,6 +804,8 @@ http.createServer(async (req, res) => {
       emptyChats: EC.status,
       adClients: AC.status
     };
+    // Сторінка відкрита всім, хто знає адресу: без токена лише стан, без імен клієнтів і деталей.
+    if (!authed(req)) return send(res, 200, { ok: body.ok, startedAt: body.startedAt, lastCycleAt: body.lastCycleAt, lastOkAt: body.lastOkAt, cards: body.cards, historyRead: body.historyRead, cycleMinutes: body.cycleMinutes, off: OPS_FEATURES(ENV).map((f) => f.name) });
     return send(res, 200, body);
   } catch (e) { return send(res, 500, { error: e.message }); }
 }).listen(Number(ENV.PORT) || 3000, () => log('http on', Number(ENV.PORT) || 3000));

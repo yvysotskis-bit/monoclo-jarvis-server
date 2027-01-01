@@ -3,6 +3,17 @@
 
 const HOUR = 3600000;
 
+// Функції, які мовчки вимкнені, бо на сервері не задано змінних.
+const FEATURES = [
+  { name: 'чернетки відповідей у Telegram', need: ['ANTHROPIC_API_KEY'] },
+  { name: 'контроль посилок Нової Пошти', need: ['NP_API_KEY'] },
+  { name: 'спільний з розширенням скрипт', need: ['BRAIN_URL', 'BRAIN_TOKEN'] },
+  { name: 'зв\'язок розширення із сервером', need: ['JARVIS_TOKEN'] }
+];
+function missingFeatures(env) {
+  return FEATURES.map((f) => ({ name: f.name, vars: f.need.filter((k) => !String(env[k] || '').trim()) })).filter((f) => f.vars.length);
+}
+
 module.exports = function makeOps(ctx) {
   const { store, persist, keycrm, internalGet, tgSend, esc, log, F, status: cycleStatus, CYCLE_MIN } = ctx;
   const ENV = process.env;
@@ -106,3 +117,4 @@ module.exports = function makeOps(ctx) {
 
   return { health, runHealth, noteMessages, digestAuto, undoStage };
 };
+module.exports.missingFeatures = missingFeatures;

@@ -23,7 +23,7 @@ const FUNNEL_STAGES = [
 ];
 const STAGE = Object.fromEntries(FUNNEL_STAGES.map((s) => [s.key, s]));
 const OPEN_KEYS = ['new', 'consult', 'price', 'sketch', 'sketch_sent', 'invoice', 'remind'];
-const WAIT_KEYS = ['price', 'sketch_sent', 'invoice'];   // тут чекаємо на клієнта: тиша понад добу → «Нагадування»
+const WAIT_KEYS = ['consult', 'price', 'sketch_sent', 'invoice'];   // тут чекаємо на клієнта: тиша близько доби → «Нагадування»
 const HOT_KEYS = ['sketch', 'sketch_sent', 'invoice'];   // передоплату внесено або рахунок виставлено
 // Стара спільна воронка: картки Monoclo переносимо в нову, щойно ви працюєте з чатом.
 const OLD_MAP = { 'новий': 'new', 'взято в роботу': 'consult', 'виставлено рахунок': 'invoice', 'нагадування що до замовлення': 'remind', 'індивідуальні замовлення': 'consult' };
@@ -31,7 +31,9 @@ const HOT_MARK = '🔥 ';
 const AUTO_ITEM = /· свій принт$|^Друк на рукаві$|^Постер A[23]$/;
 const manualProducts = (card) => (card.products || []).filter((p) => !AUTO_ITEM.test(p.name || ''));
 const FDAY = 24 * 3600 * 1000;
-const NUDGE_GAPS = [5 * FDAY, 8 * FDAY];   // після 1-го нагадування наступне за 5 днів, після 2-го за 8 (≈ два тижні разом)
+const FHOUR = 3600 * 1000;
+const NUDGE_GAPS = [4 * FDAY, 8 * FDAY];   // 2-ге нагадування на 5-й день (ще у 7-денному вікні Instagram), 3-тє за 8 днів (уже через застосунок Instagram)
+const IG_WINDOW = 7 * FDAY;                  // довше менеджер не може відповісти в Instagram через KeyCRM: відлік від останнього повідомлення клієнта
 const LOSS_AFTER_LAST = 3 * FDAY;            // після 3-го нагадування чекаємо ще 3 дні, потім пропонуємо закрити
 
 const fnorm = (t) => String(t || '').toLowerCase().replace(/[’'`ʼ]/g, '').replace(/\s+/g, ' ').trim();
@@ -162,13 +164,14 @@ async function funnelLog(entry) {
 }
 
 let syncLock = null;
+const CARD_PAGES = 40;   // запобіжник, а не ліміт: 2000 відкритих карток
 async function syncFunnel(full = true) {
   if (syncLock) return syncLock;
   syncLock = (async () => {
     const meta = await funnelMeta();
     const { funnelCards: prev = {} } = await chrome.storage.local.get(['funnelCards']);
     const openIds = OPEN_KEYS.map((k) => meta.ids[k]).filter(Boolean).join(',');
-    const cards = await fetchCards({ pipeline_id: meta.pipelineId, status_id: openIds }, 4, meta);
+    const cards = await fetchCards({ pipeline_id: meta.pipelineId, status_id: openIds }, CARD_PAGES, meta);
     if (full) {
       for (const o of meta.old) {
         const ids = Object.keys(o.map).join(',');
@@ -410,8 +413,8 @@ async function addItemsToCard(card, items, hint) {
 function classifyMine(text, hasImage) {
   const t = String(text || '');
   const found = new Set();
-  if (/оплат\S*\s+(отримав|отримали|надійшл|прийшл)|отримав\S*\s+(вашу\s+)?оплат|замовлення прийнято|передав замовлення у виробництво|передаю (замовлення )?у виробництво/i.test(t)) found.add('paid');
-  if (/(передоплат\S*|200\s*грн)[\s\S]{0,80}(отримав|надійшл|прийшл|бачу)|(отримав|надійшл|прийшл|бачу)[\s\S]{0,50}(передоплат|200\s*грн)|передав\S*\s+(ваш\S*\s+)?(запит|бриф|ідею|фото)?\s*дизайнер|дизайнер\S*\s+(вже\s+)?(взяв|узяв|почав|малює|працює)/i.test(t)) found.add('sketch');
+  if (/оплат\S*\s+(отримав|отримали|надійшл|прийшл)|отримав\S*\s+(вашу\s+)?оплат|замовлення\s+(вже\s+)?прийнят[оеий]|прийня(в|ли)\s+(ваше\s+)?замовлення|передав замовлення у виробництво|передаю (замовлення )?у виробництво/i.test(t)) found.add('paid');
+  if (/(передоплат\S*|[23]00\s*грн)[\s\S]{0,80}(отримав|надійшл|прийшл|бачу)|(отримав|надійшл|прийшл|бачу)[\s\S]{0,50}(передоплат|[23]00\s*грн)|передав\S*\s+(ваш\S*\s+)?(запит|бриф|ідею|фото)?\s*дизайнер|дизайнер\S*\s+(взяв|узяв|почав)|дизайнер\S*\s+(вже|уже)\s+(взяв|узяв|почав|малює|працює)/i.test(t)) found.add('sketch');
   if (/ескіз\S*\s+(готов|підготував)|дизайнер\S*\s+підготував|ось\s+(ваш\S*\s+)?(ескіз|макет)/i.test(t) || (hasImage && /ескіз|макет/i.test(t))) found.add('sketch_sent');
   if (/UA\d{2}\s?\d{4}|4035\s?2000\s?4102\s?9528|реквізит|посиланн\S*\s+на\s+оплат|pay\.mbnk|send\.monobank|monobank\.ua\/(pay|chast)/i.test(t)) found.add('invoice');
   if (/\b(1\s?450|2\s?450|950|1\s?350|1\s?550)\s*(грн|гривень|гривні|₴)/i.test(t) || (amountsIn(t).some((n) => n >= 500) && /коштує|ціна|вартість|буде|виходить|за\s+\d/i.test(t))) found.add('price');
@@ -426,8 +429,70 @@ const REASON_LABEL = { lost_expensive: 'дорого', lost_size: 'розмір'
 const R_NOT_EXP = /не\s+(так\s+|аж\s+)?дорог|недорог/i;
 const R_EXP = /дорог|дорага|задорого|не по кишені|не потягну|бюджет|дешевш|за так[іу] (гроші|ціну)|(нема|немає|не маю)\s+(зараз\s+)?грошей|грошей\s+(нема|немає)|багатувато|многовато|ціна кусає|(завелик|висок|велик)\S*\s+ціна|ціна\s+(завелик|висок|велик)/i;
 const R_SIZE = /немає?\s+(мого\s+|потрібного\s+|такого\s+)?розміру|нема\s+(мого\s+|потрібного\s+)?розміру|не\s+мій\s+розмір|розмір\S*\s+не\s+(підійде|підходить|той|сяде)|не\s+(сяде|налізе|підійде по розміру)|маломір|великомір|(замал|завелик)\S*\s+(буде|на мене|для мене|мені)/i;
-const R_REFUSE = /^\s*(ні,?\s*|дякую,?\s*)?(вже\s+)?не\s+(треба|потрібно|актуально)[.!)\s]*$|не\s+(актуально|цікаво|буду\s+замовля)|неактуальн|передумал|передумав|відмовл|вже\s+не\s+(треба|потрібно|хочу|актуально)|(знайшл|замовил|купил)\S*\s+(в|у|в іншому|деінде)\s*інш|деінде|іншим разом|^\s*(ні,?\s*)?не хочу[.!\s]*$|ні,?\s+дякую|дякую,?\s+ні\b/i;
+const R_REFUSE = /^\s*(ні,?\s*|дякую,?\s*)?(вже\s+)?не\s+(треба|потрібно|актуально)[.!)\s]*$|не\s+(актуально|цікаво|буду\s+замовля)|неактуальн|передумал|передумав|відмовл|вже\s+не\s+(треба|потрібно|хочу|актуально)|(знайш(ов|л)|замови(в|л)|купи(в|л))\S*\s+(в|у)\s*інш|деінде|іншим разом|^\s*(ні,?\s*)?не хочу[.!\s]*$|(^|[^\p{L}])ні,?\s+дякую|дякую,?\s+ні(?!\p{L})/iu;
 const R_THINK = /подума(ю|ти|єм|ємо|ю ще)|порад(жусь|юсь|итись|итися)|(напишу|відпишу|відповім)\s+(пізніше|потім|згодом|ввечері|завтра)|дам знати|ще не вирішил|вирішу|подумать|посоветуюсь/i;
+
+// ---------- Чим закінчилась розмова ----------
+// «Останнім писав клієнт» ще не означає, що він чекає: «дякую» чи «подумаю» для таймера те саме, що тиша.
+// ours — останніми писали ми; complaint, question, answer — клієнт чекає на нас; refuse — відмовився;
+// think, bye, none — відповідати нема на що.
+const NEEDS_REPLY = ['complaint', 'question', 'answer'];
+const R_SYSTEM = /^\s*(повідомлення (було )?видалено|(ви)?відреагува\S*[\s\S]{0,60}|liked a message|reacted [\s\S]{0,60})\s*$/i;
+const R_COMPLAINT = new RegExp([
+  '(прийш|надійш|прислали|надіслали|отрима)\\S*[\\s\\S]{0,40}(не\\s+т(ой|е|а|у|і)(?!\\p{L})|інш(ий|е|а|у|ого)\\s+(розмір|колір|принт|худі|футболк|товар)|брак(?!\\p{L})|дефект|пошкоджен|порван)',
+  'бракован|(є|має|з)\\s+(брак|дефект)|потріска(в|л)|обліз(л|ає|(?!\\p{L}))|(?<!не\\s)злазить|відклеї(в|л)|порва(в|л)\\S*|розійш\\S*\\s+шов|розліз|полиня(в|л)|вицві(в|л)',
+  'поверн(іть|ути)\\s+(мені\\s+)?(гроші|кошти|оплату)|повернення\\s+(коштів|грошей)',
+  'скарг|жахлив|обман|шахра|кинули мене|ігнору(єте|ють)|(досі|так і)\\s+не\\s+(прийш|отрима|відправ|надійш)'
+].join('|'), 'iu');
+const R_ASK = /\?|(^|[^\p{L}])(скільки|коли|який|яка|яке|які|якої|якого|де|куди|чому|чи|як|можна|можете|можливо|підкажіть|розкажіть|покажіть|скиньте|надішліть|є в наявності|почому|сколько|когда|какой|какая|можно|подскажите)(?!\p{L})/iu;
+const R_BYE = /(дуже|велике|щиро|добре|гаразд|ок|окей|okay|ok|ага|так|зрозуміл\p{L}*|поня(л|в)\p{L}*|супер|клас|круто|чудово|прекрасно|дякую|дякуємо|дяка|спасибі|спасибо|навзаєм|взаємно|вам|і|та|за|відповідь|інформацію|допомогу|гарного|гарної|хорошого|доброго|чудового|приємного|дня|вечора|вечору|ночі|вихідних|настрою|до побачення|бувайте|на все добре|все|з новим роком|зі святами|також|теж|буду чекати|чекаю|чекатиму)(?!\p{L})/giu;
+
+function textOutcome(m) {
+  const t = String(m.text || '').trim();
+  if (R_SYSTEM.test(t)) return 'none';
+  if (!t) return m.img ? 'answer' : 'none';
+  const hypothetical = t.includes('?') && /якщо|раптом|чи\s+(можна|не|є)|можлив/i.test(t);   // питають наперед, ще нічого не сталось
+  if (R_COMPLAINT.test(t) && !hypothetical) return 'complaint';
+  if (R_REFUSE.test(t)) return 'refuse';
+  if (R_THINK.test(t) && !t.includes('?')) return 'think';
+  // Від ввічливих слів і емодзі нічого не лишилось: клієнт попрощався.
+  if (!t.includes('?') && !/[\p{L}\p{N}]/u.test(t.replace(R_BYE, ' '))) return 'bye';
+  return R_ASK.test(t) ? 'question' : 'answer';
+}
+
+// Беремо все, що клієнт написав після нашої останньої відповіді; найважливіше переважає.
+function chatOutcome(messages) {
+  const tail = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].mine === true) break;
+    if (messages[i].mine === false) tail.unshift(messages[i]);
+  }
+  if (!tail.length) return { kind: messages.length ? 'ours' : 'none', at: 0, quote: '' };
+  const kinds = tail.map(textOutcome);
+  const kind = ['complaint', 'refuse', 'question', 'answer', 'think', 'bye', 'none'].find((k) => kinds.includes(k));
+  const src = tail[kinds.indexOf(kind)];
+  return { kind, at: src.at || 0, quote: (String(src.text || '').replace(/\s+/g, ' ').trim() || (src.img ? '[фото]' : '')).slice(0, 120) };
+}
+// Клієнт писав після нас і справді чекає на відповідь. Без розбору (стара картка) вважаємо, що чекає.
+const clientWaits = (st) => !st.outcome || (NEEDS_REPLY.includes(st.outcome.kind) && !((st.handledAt || 0) >= (st.outcome.at || 0) && st.handledAt));
+
+// Коли нагадати: приблизно за 20 годин від останнього повідомлення клієнта, але не раніше 4 годин після нашого.
+function remindDueAt(st, last) {
+  const c = st.lastClientAt || 0;
+  if (!c || last - c > 20 * FHOUR) return last + FDAY;
+  return Math.max(last + 4 * FHOUR, c + 20 * FHOUR);
+}
+// Скільки лишилось до кінця 7-денного вікна Instagram (мс); null, коли клієнт ще не писав.
+const igLeft = (st) => (st.lastClientAt ? st.lastClientAt + IG_WINDOW - Date.now() : null);
+function kyivHour() {
+  return Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Kyiv', hour: '2-digit', hour12: false }).format(new Date())) % 24;
+}
+
+// «Лишити»: цю саму пропозицію більше не показуємо.
+async function dismissSuggest(id) {
+  const st = await fstate(id);
+  return setFstate(id, { suggest: null, dismissed: st.suggest === 'paid' ? 'paid' : st.reasonQuote || 'silent', dismissedAt: Date.now() });
+}
 
 function reasonFromClient(texts) {
   const recent = (texts || []).map((t) => String(t || '')).filter(Boolean).slice(-5);
@@ -453,7 +518,7 @@ function reasonPatch(card, st, texts) {
   if (!r) return {};
   const patch = {};
   if (st.reason !== r.key || st.reasonQuote !== r.quote) Object.assign(patch, { reason: r.key, reasonQuote: r.quote, reasonAt: Date.now() });
-  if (r.refused && st.suggest !== 'paid' && !(st.suggest && STAGE[st.suggest] && STAGE[st.suggest].lost)) {
+  if (r.refused && st.dismissed !== r.quote && st.suggest !== 'paid' && !(st.suggest && STAGE[st.suggest] && STAGE[st.suggest].lost)) {
     patch.suggest = r.key === 'think' ? 'lost_other' : r.key;
   }
   return patch;
@@ -566,7 +631,7 @@ async function funnelBriefToTg() {
 async function catchUp(card, mine, transcript) {
   const st = await fstate(card.id);
   // Те саме вже розбирали: пропускаємо.
-  const sig = mine.map((m) => (m.text || '').slice(0, 40) + (m.img ? '#' : '')).join('|');
+  const sig = 'v3|' + mine.map((m) => (m.text || '').slice(0, 40) + (m.img ? '#' : '')).join('|');
   if (st.seenSig === sig && card.inNew) return card;
   let best = null;
   let sawSketch = false;
@@ -590,7 +655,10 @@ async function catchUp(card, mine, transcript) {
     const to = !card.inNew && STAGE[best].rank <= curRank ? (curKey === 'new' ? 'consult' : curKey) : best;
     card = await setStage(card, to, { by: 'catchup' });
   }
-  if (found.has('paid') && card.key !== 'paid') patch.suggest = 'paid';
+  if (found.has('paid') && card.key !== 'paid') {
+    patch.paidSeen = true;
+    if (st.dismissed !== 'paid') patch.suggest = 'paid';
+  }
   if (!card.products.length) {
     for (const m of mine) {
       const items = itemsFromText(m.text);
@@ -656,11 +724,12 @@ async function onHistory({ cardId, messages }) {
   const patch = {};
   if (lastMine) patch.lastMineAt = lastMine;
   if (lastClient) patch.lastClientAt = lastClient;
+  patch.outcome = chatOutcome(messages);
   // Причину шукаємо лише в репліках клієнта після останньої відповіді менеджера і трохи раніше.
   Object.assign(patch, reasonPatch(card, st, client.slice(-5).map((m) => m.text)));
   if (card.inNew && card.key === 'remind') {
     const since = st.remindAt || card.changedAt || 0;
-    if (lastClient > since && lastClient >= lastMine) {
+    if (lastClient > since && lastClient >= lastMine && clientWaits(patch)) {
       card = await setStage(card, st.prev && st.prev !== 'remind' && OPEN_KEYS.includes(st.prev) ? st.prev : 'consult', { by: 'reply' });
       Object.assign(patch, { prev: null, nudges: 0, suggest: null });
     } else {
@@ -703,7 +772,9 @@ async function onChatOpen({ name, lastIsClient, mine, client, transcript }) {
   if (lastIsClient) {
     const st = await fstate(card.id);
     await setFstate(card.id, { lastClientAt: Date.now() });
-    if (card.inNew && card.key === 'remind') {
+    const lastText = Array.isArray(client) && client.length ? client[client.length - 1] : null;
+    const polite = lastText && ['think', 'bye', 'refuse'].includes(textOutcome(lastText));   // «дякую», «подумаю»: відповідати нема на що
+    if (card.inNew && card.key === 'remind' && !polite) {
       card = await setStage(card, st.prev && OPEN_KEYS.includes(st.prev) && st.prev !== 'remind' ? st.prev : 'consult', { by: 'reply' });
       await setFstate(card.id, { prev: null, nudges: 0, suggest: null });
     }
@@ -749,17 +820,24 @@ async function funnelTick(force = false) {
     const stageAt = {};
     for (const e of flog) if (e.id && e.at > (stageAt[e.id] || 0)) stageAt[e.id] = e.at;
     let moved = 0;
+    const h = kyivHour();
+    const awake = h >= 9 && h < 21;   // уночі нікому не нагадуємо
+    // Таймер на «Консультації» з'явився у 1.3: розмови, що затихли задовго до цього, разом у «Нагадування» не сиплемо.
+    let { consultTimerSince } = await chrome.storage.local.get(['consultTimerSince']);
+    if (!consultTimerSince) { consultTimerSince = Date.now(); await chrome.storage.local.set({ consultTimerSince }); }
     for (const card of Object.values(cards)) {
       if (!card.inNew) continue;
       const st = funnelState[card.id] || {};
       if ((st.holdUntil || 0) > Date.now()) continue;   // етап щойно повернули вручну («скасувати»): таймер не чіпає добу
       if (WAIT_KEYS.includes(card.key)) {
+        if (!awake || st.paidSeen || st.orderPaid || (st.outcome && st.outcome.kind === 'refuse')) continue;
         // Чекаємо на клієнта від нашого останнього повідомлення. Час зміни етапу беремо, лише коли переписки не бачили:
         // інакше перенесення карток між воронками скидало б відлік.
         const known = st.lastMineAt || Math.max(card.statusAt || 0, stageAt[card.id] || 0);
         const last = known || card.changedAt || 0;
-        const clientAfter = (st.lastClientAt || 0) > last;
-        if (!clientAfter && last && Date.now() - last > FDAY) {
+        if (card.key === 'consult' && (!st.lastMineAt || last < consultTimerSince - 3 * FDAY)) continue;
+        const clientAfter = (st.lastClientAt || 0) > last && clientWaits(st);
+        if (!clientAfter && last && Date.now() > remindDueAt(st, last)) {
           try {
             await setStage(card, 'remind', { by: 'timer', communicateAt: Date.now() });
             // Пропозицію закрити (клієнт прямо відмовився) не скидаємо.
@@ -775,7 +853,7 @@ async function funnelTick(force = false) {
           } catch (e) { await chrome.storage.local.set({ funnelTickErr: `${card.id}: ${e.message}` }); }
         }
       } else if (card.key === 'remind') {
-        if ((st.nudges || 0) >= 3 && Date.now() - (st.lastNudgeAt || 0) > LOSS_AFTER_LAST && !st.suggest) {
+        if ((st.nudges || 0) >= 3 && Date.now() - (st.lastNudgeAt || 0) > LOSS_AFTER_LAST && !st.suggest && Date.now() - (st.dismissedAt || 0) > 7 * FDAY) {
           await setFstate(card.id, { suggest: lossFor(st.prev, st.reason) });
         }
       }
@@ -928,7 +1006,7 @@ generate = async function (msg) {
         const parts = [`Воронка KeyCRM: картка на етапі «${card.key && STAGE[card.key] ? STAGE[card.key].label : 'стара воронка'}».`];
         if (card.key === 'remind') parts.push(`Нагадувань уже надіслано: ${st.nudges || 0} з 3.`);
         if (st.reason) {
-          const how = { lost_expensive: 'клієнту дорого. Не знижуй ціну і не обіцяй знижок без Юрія: покажи цінність (тканина, DTF-друк, ескіз під клієнта), запропонуй частини monobank із сумою одного платежу або дешевший виріб (футболка замість худі)', lost_size: 'клієнт сумнівається в розмірі. Дай заміри з розмірної сітки, спитай зріст і звичний розмір, нагадай про оверсайз-крій', lost_other: 'клієнт відмовився. Подякуй, не тисни, залиш двері відчиненими одним коротким питанням', think: 'клієнт хоче подумати. Дізнайся, що саме зупиняє, і запропонуй найменший наступний крок (передоплата 200 грн, ескіз без зобов\'язань щодо пошиття)' }[st.reason];
+          const how = { lost_expensive: 'клієнту дорого. Не знижуй ціну і не обіцяй знижок без Юрія: покажи цінність (тканина, DTF-друк, ескіз під клієнта), запропонуй частини monobank із сумою одного платежу або дешевший виріб (футболка замість худі)', lost_size: 'клієнт сумнівається в розмірі. Дай заміри з розмірної сітки, спитай зріст і звичний розмір, нагадай про оверсайз-крій', lost_other: 'клієнт відмовився. Подякуй, не тисни, залиш двері відчиненими одним коротким питанням', think: 'клієнт хоче подумати. Дізнайся, що саме зупиняє, і запропонуй найменший наступний крок (передоплата 300 грн, ескіз без зобов\'язань щодо пошиття)' }[st.reason];
           if (how) parts.push(`Заперечення з чату: «${st.reasonQuote || ''}». Що робити: ${how}.`);
         }
         const own = manualProducts(card);
@@ -946,7 +1024,7 @@ generate = async function (msg) {
 };
 HANDLERS['mc-draft'] = (m) => generate(m);
 
-// ---------- Квитанція: 200 грн → «Ескіз у роботі», повна сума → пропозиція «Оплачено» ----------
+// ---------- Квитанція: до 300 грн → «Ескіз у роботі», повна сума → пропозиція «Оплачено» ----------
 
 const _receipt11 = HANDLERS['mc-receipt-check'];
 HANDLERS['mc-receipt-check'] = async (m) => {
